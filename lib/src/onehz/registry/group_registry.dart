@@ -259,9 +259,14 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
   GroupDecl(
     id: 'day.blocks',
     kind: GroupKind.algorithm,
-    counter: 2, // 2: a motion-confirmed workout window is kept past maxWorkoutMin
+    counter: 3, // 3: multi-modal workout detection + 5-bucket physiologicalSportClassifier
     members: ['detectNaps', 'autoDetectWorkouts', 'positionSeries'],
-    api: ['hrRecovery', 'AutoWorkoutDetector.motionPoints'],
+    api: [
+      'hrRecovery',
+      'AutoWorkoutDetector.motionPoints',
+      'defaultSportClassifier',
+      'physiologicalSportClassifier',
+    ],
     deps: ['found.core', 'sleep.stage', 'found.calibration'],
     files: [
       'lib/src/aggregate/aggregator.dart',

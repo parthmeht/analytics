@@ -24,6 +24,7 @@ void main() {
       'hrv.freq': 3,
       'sleep.stage': 5, // 5: StagingMethod.v2 refresh
       'night.rhythm': 3,
+      'day.blocks': 3, // 3: multi-modal workout detection + physiologicalSportClassifier
     };
     expect({for (final g in kAnalyticsGroupRegistry.groups)
       if (g.counter != 1) g.id: g.counter},

@@ -1,21 +1,28 @@
 // auto_detect.dart — opt-in "did you just work out?" SUGGESTION detector.
 //
 // Opt-in workout suggestion detector (ported from AutoWorkoutDetector.swift).
-// DELIBERATELY conservative (low sensitivity): a sustained ≥12-min elevation of
-// HR ≥ max(RHR+[elevatedMarginBPM], RHR+[hrrFloorFraction]·HRR) — RHR+59 at
-// RHR 60 / HRmax 190 — brief (≤90 s) dips tolerated, near windows merged,
-// observed rests of up to 15 min bridged when their mean HR stays above
-// resting (see [restBridgeMaxS]), optional motion confirmation, overlap-excluded against
-// saved spans.
-// (The header and the note used to quote "RHR+30", the margin this detector
-// deliberately abandoned: see [hrrFloorFraction] for the 30 false windows on a
-// sedentary week that motivated replacing it.)
+// DELIBERATELY conservative (low sensitivity):
+//   1. Sustained cardio / sports: ≥12-min elevation of
+//      HR ≥ max(RHR+[elevatedMarginBPM], RHR+[hrrFloorFraction]·HRR) — RHR+59 at
+//      RHR 60 / HRmax 190 — brief (≤90 s) dips tolerated, near windows merged,
+//      observed rests of up to 15 min bridged when their mean HR stays above
+//      resting (see [restBridgeMaxS]), optional motion confirmation, thermal-
+//      shower and marginal-stress guards on the low-motion onset bypass, and
+//      low-cadence chore rejection when hardware step counts are present.
+//   2. Pulsatile set/rest clusters (strength training, weightlifting, CrossFit,
+//      HIIT): ≥4 motion-confirmed effort surges linked by ≤5-min active-recovery
+//      rests (HR ≥ RHR+0.18·HRR) spanning ≥20 min, with multi-block transitions
+//      up to 19 min bridged when recovery HR stays ≥ RHR+0.15·HRR.
+//   3. Cadence-confirmed purposeful walks: ≥20 min of sustained ambulatory gait
+//      (mean ≥95 spm, ≥75% of minutes ≥85 spm; Tudor-Locke et al. 2018) with
+//      mild HR elevation (≥ RHR + max(15, 0.20·HRR)) on straps carrying an
+//      on-chip pedometer (never imputed when absent).
 //
 // This NEVER writes a row — it only ever SUGGESTS.
 //
 // HYBRID SEAM: every surviving bout is run through a [SportClassifier]; the
-// default returns "detected" (no sport typing). OpenStrap's motion-based HAR typer
-// can be injected to type each bout when high-rate accel features exist.
+// default returns "detected" (no sport typing), while callers such as edge's
+// derivation engine pass [physiologicalSportClassifier].
 //
 // Pure / headless: no I/O, no clock, dart:math only. All ts/start/end are unix
 // SECONDS. NOT medical advice.
@@ -68,11 +75,29 @@ class SavedWorkoutSpan {
 }
 
 /// One motion-intensity reading aligned to the HR timeline (optional confirmation
-/// signal). [intensity] is L2 gravity-delta vs the previous record.
+/// signal). [intensity] is L2 gravity-delta/s vs the previous record.
 class MotionPoint {
   final int ts;
   final double intensity;
   const MotionPoint(this.ts, this.intensity);
+}
+
+/// Credited hardware pedometer steps over one UTC epoch minute
+/// `[minuteIndex * 60, (minuteIndex + 1) * 60)`. Only supplied by straps that
+/// carry an on-chip step counter (e.g. WHOOP 5.0 / MG); null otherwise.
+class MinuteStepPoint {
+  final int minuteIndex;
+  final int steps;
+  const MinuteStepPoint(this.minuteIndex, this.steps);
+}
+
+/// Calibrated wrist skin-temperature reading in degrees Celsius at [ts] (unix
+/// seconds). Only supplied on straps with calibrated °C output (e.g. WHOOP 5.0
+/// / MG centi-°C); never fabricated from raw ADC counts.
+class SkinTempPoint {
+  final int ts;
+  final double tempC;
+  const SkinTempPoint(this.ts, this.tempC);
 }
 
 /// Opt-in suggestion detector.
@@ -84,34 +109,15 @@ class AutoWorkoutDetector {
   static const int elevatedMarginBPM = 40;
 
   /// PRIMARY gate: a bout must sit at ≥ this fraction of heart-rate RESERVE
-  /// (HRmax − RHR), not just a few bpm above rest. Calibrated on a full week of a
-  /// sedentary user's data (zero real workouts): a fixed RHR+30 margin (≈90 bpm)
-  /// flagged 30 windows; 0.45·HRR (~117 bpm at RHR 57 / HRmax 190) rejects
-  /// ordinary daytime and even a 3 h steady-state evening elevation, leaving only
-  /// short genuinely-cardio bouts (avg ≥ ~120 bpm) — which is exactly what a "did
-  /// you work out?" prompt should ask about.
+  /// (HRmax − RHR), not just a few bpm above rest.
   static const double hrrFloorFraction = 0.45;
 
-  // There is deliberately no HRmax fallback. A population 190 put the %HRR
-  // gate ~12 bpm too high for a 62-year-old at RHR 62 (120 vs 108 on their
-  // age line) and too low for anyone whose real ceiling is above 190, and
-  // nothing in the result said a default was used. No ceiling → no
-  // suggestions; see [detect] and [autoDetectWorkouts].
+  /// Low-motion windows that rely on the HR-onset bypass (stationary cycling)
+  /// must sustain at least this fraction of %HRR, rejecting marginal seated
+  /// stress / standing tachycardia hovering just above [hrrFloorFraction].
+  static const double lowMotionOnsetMinHrrFraction = 0.50;
 
-  /// A suggested WORKOUT is time-bounded. A sustained elevation longer than this
-  /// (observed: ~3 h of steady 131 bpm from an active evening) is lifestyle
-  /// activity, not a workout — don't suggest it. Endurance sessions beyond this
-  /// are better logged manually than auto-prompted.
-  ///
-  /// EXCEPT when measured motion confirms the window (mean ≥
-  /// [motionConfirmMean]): the cap dropped a 133-min basketball game whole
-  /// (mean 157 bpm, 0.43 g/s), and a long game, match or hike is what a moving
-  /// wrist looks like. HR-only mode, a window with no motion samples and a
-  /// low-motion window let through by the HR-onset bypass all keep the cap: an
-  /// onset says the effort started, not that it lasted. So does a window whose
-  /// motion mean is not finite, or whose motion samples cover under half of
-  /// its effort samples. ESTIMATE, like the cap itself — engineering rules
-  /// (the half included) with no published basis.
+  /// A suggested WORKOUT is time-bounded unless measured motion confirms it.
   static const int maxWorkoutMin = 120;
 
   /// A candidate must hold the gate for a contiguous span ≥ this (12 min).
@@ -121,83 +127,60 @@ class AutoWorkoutDetector {
   static const int maxDipS = 90;
 
   /// A GAP IN THE DATA longer than this breaks the span.
-  ///
-  /// A dip is "HR present and low"; a gap is "no HR at all", and only the dip
-  /// used to be time-bounded — so an off-wrist stretch produced no samples, the
-  /// loop never saw it, and the span simply resumed at the next elevated
-  /// sample. Two 12-minute efforts 40 minutes apart came out as one 64-minute
-  /// workout whose mean HR (a mean over present samples only) still read
-  /// normal. Absence of data is not evidence of continuity.
   static const int maxGapS = 90;
 
-  /// Two windows whose gap is strictly < this are merged (5 min),
-  /// unconditionally — a gap this short is a dip, not a pause.
+  /// Two windows whose gap is strictly < this are merged (5 min).
   static const int mergeGapS = 5 * 60;
 
-  /// A REST between two bouts up to this long (inclusive) is bridged into ONE
-  /// workout — but only when [_restBridgeHolds] says the pause was observed and
-  /// the heart never went back to rest. 15 min.
-  ///
-  /// [mergeGapS] alone split every sport with real breaks in it: tennis for an
-  /// hour with a 5-10 min sit-down after 20 min, set breaks in padel, a
-  /// half-time, a water stop on a long ride. During the sit-down HR falls
-  /// below the gate, the span closes after [maxDipS], and the two halves sat
-  /// 7-8 min apart — past the 5-min merge — so the user got two "did you work
-  /// out?" prompts for one match. Fifteen minutes covers a sit-down,
-  /// a changeover and a half-time; a morning and an evening run, or a session
-  /// after lunch, are hours apart and never come near it.
+  /// A REST between two steady cardio bouts up to this long (inclusive) is
+  /// bridged into ONE workout when [_restBridgeHolds] passes (15 min).
   static const int restBridgeMaxS = 15 * 60;
 
+  /// Maximum active-recovery transition bridged between two motion-confirmed
+  /// pulsatile set/rest blocks (e.g. changing racks/stations in a gym, 19 min).
+  static const int clusterBridgeMaxS = 19 * 60;
+
   /// During a bridged rest the mean HR must stay at or above
-  /// RHR + this fraction of heart-rate reserve (≈ RHR+20 at RHR 60 /
-  /// HRmax 190). Recovery from a real effort holds HR well clear of resting
-  /// for many minutes (post-exercise HR recovery has a fast vagal phase in
-  /// the first minute and a slow phase lasting several more; Imai et al.
-  /// 1994), so a sit-down between games clears this; HR that has fallen back
-  /// to a seated baseline means the effort is over and the next bout is a new
-  /// one. The %HRR form mirrors
-  /// [hrrFloorFraction] so the bar scales with the user's range rather than
-  /// a fixed bpm offset.
+  /// RHR + this fraction of heart-rate reserve (Imai et al. 1994).
   static const double restBridgeHrrFraction = 0.15;
 
   /// When a motion series is supplied, the window's mean per-second motion
   /// intensity (L2 gravity-vector change/s, in g) must be ≥ this to qualify.
-  /// 0.05 was far too low — desk fidgeting/typing/gesturing while seated averages
-  /// above it, so an elevated resting HR alone got confirmed as a "workout". Real
-  /// ambulatory exercise (walking/running/lifting) sustains well above 0.15.
-  /// Ignored in HR-only mode.
   static const double motionConfirmMean = 0.15;
 
-  /// Lookback immediately before a span's start, used to test for an
-  /// exercise-like HR ONSET as a motion-gate bypass — see [onsetRiseBpm].
+  /// Lookback immediately before a span's start for the HR-onset bypass.
   static const int onsetLookbackS = 180;
 
   /// The onset check's "post" window: the first stretch of the span itself.
   static const int onsetWindowS = 180;
 
-  /// Bypass the motion-confirmation gate when it fails BUT the HR shows a
-  /// genuine exercise ONSET: mean bpm over [onsetWindowS] at the START of the
-  /// span must rise by at least this many bpm versus mean bpm over
-  /// [onsetLookbackS] immediately BEFORE it.
-  ///
-  /// Real aerobic effort produces a fast (~1-2 min time-constant) phase-II HR
-  /// kinetic response right as exertion begins (Whipp & Wasserman 1972) —
-  /// exactly what low-limb-swing cardio (cycling, rowing) shows even though
-  /// the wrist stays still on a handlebar/oar and [motionConfirmMean] (tuned
-  /// for arm-swing activities) never clears. A slow-drifting elevation —
-  /// fever, heat, anxiety climbing over many minutes, or a plateau with no
-  /// visible start because the data begins mid-elevation — shows no such rise
-  /// and stays gated: this is what keeps the bypass from turning "every
-  /// sustained heart-rate elevation" into a suggested activity. No usable
-  /// pre-window (nothing in [onsetLookbackS], e.g. the day/recording starts
-  /// mid-span) → the onset can't be evaluated → abstain, motion gate stays in
-  /// force (never fabricate an onset that isn't there).
+  /// Phase-II HR kinetic onset rise threshold (Whipp & Wasserman 1972).
   static const double onsetRiseBpm = 25.0;
 
-  /// Per-second motion intensity = L2 magnitude of the gravity change vs the
-  /// previous record. First row → 0. Empty input → [].
-  /// [gravTs]/[gx]/[gy]/[gz] are parallel arrays for building the optional [motion] argument.
-  /// [gravTs]/[gx]/[gy]/[gz] are parallel arrays (any order; sorted internally).
+  // ── Pulsatile set/rest cluster constants (ESTIMATE) ──────────────────────
+  static const int minSurgeDurationS = 30;
+  static const int maxSurgeDipS = 20;
+  static const int maxInterSetRestS = 5 * 60;
+  static const int minClusterSurges = 4;
+  static const int minClusterDurationS = 20 * 60;
+  static const double surgeHrrFraction = 0.35;
+  static const int surgeMinMarginBpm = 25;
+  static const double interSetRestHrrFraction = 0.18;
+  static const double surgeMotionMinG = 0.18;
+
+  // ── Cadence-confirmed brisk walk constants (Tudor-Locke et al. 2018) ─────
+  static const int minWalkDurationMin = 20;
+  static const int walkActiveMinuteSpm = 85;
+  static const double walkMeanMinSpm = 95.0;
+  static const int maxWalkPauseMin = 2;
+  static const double walkMinHrrFraction = 0.20;
+  static const int walkMinMarginBpm = 15;
+  static const double walkMotionMinG = 0.12;
+
+  /// Per-second motion intensity = L2 magnitude of the gravity change per
+  /// elapsed second vs the previous record (`0` on the first sample or across
+  /// any record hole > [maxGapS] so an off-wrist/sync gap never manufactures a
+  /// single-sample orientation spike).
   static List<MotionPoint> motionPoints(
       List<int> gravTs, List<double> gx, List<double> gy, List<double> gz) {
     final n = gravTs.length;
@@ -206,42 +189,44 @@ class AutoWorkoutDetector {
       ..sort((a, b) => gravTs[a].compareTo(gravTs[b]));
     final out = <MotionPoint>[];
     double? px, py, pz;
+    int? prevTs;
     for (var k = 0; k < n; k++) {
       final i = idx[k];
+      final t = gravTs[i];
       final double intensity;
-      if (k == 0 || px == null) {
+      if (k == 0 || px == null || prevTs == null) {
         intensity = 0.0;
       } else {
-        final dx = gx[i] - px;
-        final dy = gy[i] - py!;
-        final dz = gz[i] - pz!;
-        intensity = math.sqrt(dx * dx + dy * dy + dz * dz);
+        final dt = t - prevTs;
+        if (dt <= 0 || dt > maxGapS) {
+          intensity = 0.0;
+        } else {
+          final dx = gx[i] - px;
+          final dy = gy[i] - py!;
+          final dz = gz[i] - pz!;
+          intensity = math.sqrt(dx * dx + dy * dy + dz * dz) / dt;
+        }
       }
-      out.add(MotionPoint(gravTs[i], intensity));
+      out.add(MotionPoint(t, intensity));
       px = gx[i];
       py = gy[i];
       pz = gz[i];
+      prevTs = t;
     }
     return out;
   }
 
-  /// Detect candidate sustained-elevated-HR workout windows.
-  ///
-  /// [hrTs]/[hrBpm] the day's HR samples (parallel, any order; empty → []).
-  /// [restingBpm] nightly resting HR for the day; null → [] (the gate
-  /// would sit on an invented anchor).
-  /// [maxBpm] the user's HRmax (measured or age-predicted); null → [] (the
-  /// %HRR gate cannot be placed without it).
-  /// [motion] OPTIONAL continuous motion series for confirmation; null/empty →
-  /// HR-only. [savedSpans] already-saved windows to exclude by overlap.
-  /// [classify] the sport seam — runs on each surviving bout; default
-  /// [defaultSportClassifier] returns "detected" (no sport typing).
+  /// Detect candidate workout windows across sustained cardio, pulsatile
+  /// set/rest clusters (when [motion] is supplied), and cadence-confirmed brisk
+  /// walks (when [stepMinutes] is supplied).
   static List<DetectedWorkout> detect({
     required List<int> hrTs,
     required List<int> hrBpm,
     int? restingBpm,
     int? maxBpm,
     List<MotionPoint>? motion,
+    List<MinuteStepPoint>? stepMinutes,
+    List<SkinTempPoint>? skinTempC,
     List<SavedWorkoutSpan> savedSpans = const [],
     SportClassifier classify = defaultSportClassifier,
   }) {
@@ -252,13 +237,182 @@ class AutoWorkoutDetector {
     final ts = [for (final i in order) hrTs[i]];
     final bpm = [for (final i in order) hrBpm[i]];
 
-    // %HRR floor (primary), never below the RHR+margin safety floor.
     final rhr = restingBpm;
     final hrrFloor = (rhr + hrrFloorFraction * (maxBpm - rhr)).round();
     final floor = math.max(rhr + elevatedMarginBPM, hrrFloor);
+    final bridgeFloor = math.min(
+        floor, (rhr + restBridgeHrrFraction * (maxBpm - rhr)).round());
 
-    // --- 1+2+3: grow sustained spans tolerating brief dips ---
-    final spans = <List<int>>[]; // [start, end]
+    final motionSeries = (motion == null || motion.isEmpty)
+        ? null
+        : ([...motion]..sort((a, b) => a.ts.compareTo(b.ts)));
+
+    Map<int, int>? stepByMin;
+    if (stepMinutes != null && stepMinutes.isNotEmpty) {
+      stepByMin = <int, int>{
+        for (final p in stepMinutes)
+          if (p.steps >= 0) p.minuteIndex: p.steps,
+      };
+      if (stepByMin.isEmpty) stepByMin = null;
+    }
+
+    final tempSeries = (skinTempC == null || skinTempC.isEmpty)
+        ? null
+        : ([
+            for (final p in skinTempC)
+              if (p.tempC.isFinite) p
+          ]..sort((a, b) => a.ts.compareTo(b.ts)));
+
+    // Precompute motion-confirmed effort surges whenever 1 Hz motion exists;
+    // reused both by Modality 2 (pulsatile set/rest clusters) and to count
+    // surges inside Modality 1 windows for sport classification and chore
+    // disambiguation.
+    final surges = motionSeries == null
+        ? const <_Surge>[]
+        : _detectEffortSurges(ts, bpm, motionSeries, rhr, maxBpm);
+
+    final candidates = <_Candidate>[
+      ..._detectSustainedCardio(
+        ts: ts,
+        bpm: bpm,
+        rhr: rhr,
+        maxBpm: maxBpm,
+        floor: floor,
+        bridgeFloor: bridgeFloor,
+        motionSeries: motionSeries,
+        stepByMin: stepByMin,
+        tempSeries: tempSeries,
+        surges: surges,
+        savedSpans: savedSpans,
+      ),
+      if (motionSeries != null && surges.length >= minClusterSurges)
+        ..._detectPulsatileClusters(
+          ts: ts,
+          bpm: bpm,
+          rhr: rhr,
+          maxBpm: maxBpm,
+          bridgeFloor: bridgeFloor,
+          surges: surges,
+          stepByMin: stepByMin,
+          savedSpans: savedSpans,
+        ),
+      if (stepByMin != null)
+        ..._detectBriskWalks(
+          ts: ts,
+          bpm: bpm,
+          rhr: rhr,
+          maxBpm: maxBpm,
+          motionSeries: motionSeries,
+          stepByMin: stepByMin,
+          savedSpans: savedSpans,
+        ),
+    ];
+
+    if (candidates.isEmpty) return const [];
+
+    // Coalesce overlapping detections across modalities so a single workout
+    // qualifying under more than one physiological signature (e.g. a fast run
+    // or high-HR interval session) emits exactly one suggestion.
+    candidates.sort((a, b) {
+      final c = a.start.compareTo(b.start);
+      return c != 0 ? c : a.end.compareTo(b.end);
+    });
+    final coalesced = <_Candidate>[candidates.first];
+    for (var i = 1; i < candidates.length; i++) {
+      final prev = coalesced.last;
+      final cur = candidates[i];
+      if (cur.start <= prev.end) {
+        final newEnd = math.max(prev.end, cur.end);
+        final keepRests =
+            (prev.start <= cur.start && prev.end >= cur.end) ? prev.rests : const <List<int>>[];
+        coalesced[coalesced.length - 1] = _Candidate(
+          start: prev.start,
+          end: newEnd,
+          rests: keepRests,
+          surgeCount: math.max(
+            math.max(prev.surgeCount, cur.surgeCount),
+            _countSurgesInWindow(surges, prev.start, newEnd),
+          ),
+        );
+      } else {
+        coalesced.add(cur);
+      }
+    }
+
+    final results = <DetectedWorkout>[];
+    for (final cand in coalesced) {
+      final start = cand.start, end = cand.end;
+      if (savedSpans.any((s) => _overlaps(start, end, s.startSec, s.endSec))) {
+        continue;
+      }
+
+      var hrSum = 0;
+      var hrCnt = 0;
+      var peak = 0;
+      for (var k = lowerBoundInt(ts, start); k < n && ts[k] <= end; k++) {
+        hrSum += bpm[k];
+        hrCnt++;
+        if (bpm[k] > peak) peak = bpm[k];
+      }
+      if (hrCnt == 0) continue;
+      final avg = (hrSum / hrCnt).round();
+      final durMin = (end - start) ~/ 60;
+
+      final meanMotion = _effortMeanMotion(motionSeries, cand);
+      final stepStats = _stepStatsInWindow(stepByMin, start, end);
+      final duty = _motionDutyCycle30s(motionSeries, start, end);
+      final hrStd = _hrEpochStd30s(ts, bpm, start, end);
+
+      final bout = WorkoutBout(
+        startSec: start,
+        endSec: end,
+        avgBpm: avg.toDouble(),
+        peakBpm: peak.toDouble(),
+        durationS: (end - start).toDouble(),
+        restingBpm: rhr,
+        maxBpm: maxBpm,
+        surgeCount: cand.surgeCount,
+      );
+      final feats = (meanMotion == null && stepStats == null)
+          ? null
+          : MotionFeatures(
+              meanIntensity: meanMotion ?? 0.0,
+              meanCadenceSpm: stepStats?.meanSpm,
+              cadenceActiveFraction: stepStats?.activeFraction,
+              motionDutyCycle: duty,
+              hrStdBpm: hrStd,
+            );
+      final sport = classify(bout, feats);
+
+      results.add(DetectedWorkout(
+        startSec: start,
+        endSec: end,
+        avgBpm: avg,
+        peakBpm: peak,
+        durationMin: durMin,
+        sport: sport,
+      ));
+    }
+    return results;
+  }
+
+  // ── Modality 1: Sustained Cardio ──────────────────────────────────────────
+
+  static List<_Candidate> _detectSustainedCardio({
+    required List<int> ts,
+    required List<int> bpm,
+    required int rhr,
+    required int maxBpm,
+    required int floor,
+    required int bridgeFloor,
+    required List<MotionPoint>? motionSeries,
+    required Map<int, int>? stepByMin,
+    required List<SkinTempPoint>? tempSeries,
+    required List<_Surge> surges,
+    required List<SavedWorkoutSpan> savedSpans,
+  }) {
+    final n = ts.length;
+    final spans = <List<int>>[];
     int? spanStart;
     var spanEnd = 0;
     int? dipStart;
@@ -273,33 +427,19 @@ class AutoWorkoutDetector {
     }
 
     for (var k = 0; k < n; k++) {
-      // Break on a hole in the record before anything else — see [maxGapS].
       if (k > 0 && spanStart != null && ts[k] - ts[k - 1] > maxGapS) closeSpan();
       if (bpm[k] >= floor) {
         spanStart ??= ts[k];
         spanEnd = ts[k];
-        dipStart = null; // the dip (if any) is bridged
+        dipStart = null;
       } else if (spanStart != null) {
         dipStart ??= ts[k];
         if (ts[k] - dipStart! > maxDipS) closeSpan();
       }
     }
     closeSpan();
-
     if (spans.isEmpty) return const [];
 
-    // --- 4: merge spans whose gap is strictly < mergeGapS, and bridge a
-    // rest of up to restBridgeMaxS the heart never recovered from ---
-    // The bridge floor sits between resting and the gate: "still recovering
-    // from effort", not "working out". Never above the gate itself, so a low
-    // HRmax can't make bridging stricter than the bout definition.
-    final bridgeFloor = math.min(
-        floor, (rhr + restBridgeHrrFraction * (maxBpm - rhr)).round());
-    // Two passes. The unconditional < mergeGapS merge runs first, exactly as
-    // it always has; bridging then works on its output. Done the other way
-    // round, a short gap after a bridge would grow the window past
-    // maxWorkoutMin with no cap check and the whole window, efforts that used
-    // to stand on their own included, would be thrown away.
     final joined = <List<int>>[];
     var curStart = spans[0][0], curEnd = spans[0][1];
     for (var k = 1; k < spans.length; k++) {
@@ -320,12 +460,7 @@ class AutoWorkoutDetector {
       final next = joined[k];
       final gap = next[0] - cur.end;
       if (gap <= restBridgeMaxS &&
-          // Never bridge into a window maxWorkoutMin would then throw away
-          // whole: two honest suggestions beat none.
           next[1] - cur.start <= maxWorkoutMin * 60 &&
-          // Nor across a saved workout: the overlap check below would drop
-          // the bridged window whole, taking the effort the user never saved
-          // with it. Kept apart, only the saved one is excluded.
           !savedSpans.any(
               (s) => _overlaps(cur.start, next[1], s.startSec, s.endSec)) &&
           _restBridgeHolds(ts, bpm, cur.end, next[0], bridgeFloor)) {
@@ -338,70 +473,48 @@ class AutoWorkoutDetector {
     }
     merged.add(cur);
 
-    // --- 5+6+7 ---
-    final motionSeries =
-        (motion == null || motion.isEmpty) ? null : motion;
-    final results = <DetectedWorkout>[];
+    final lowMotionHrrFloor =
+        rhr + (lowMotionOnsetMinHrrFraction * (maxBpm - rhr)).round();
+    final choreCeilingBpm = rhr + (0.52 * (maxBpm - rhr)).round();
+
+    final out = <_Candidate>[];
     for (final span in merged) {
       final start = span.start, end = span.end;
-
-      // A workout is time-bounded unless motion confirms it — decided below,
-      // once the window's motion mean is known. See [maxWorkoutMin].
       final overCap = (end - start) > maxWorkoutMin * 60;
-
-      // 6: never re-suggest a window overlapping a saved workout.
       if (savedSpans.any((s) => _overlaps(start, end, s.startSec, s.endSec))) {
         continue;
       }
 
-      // window HR samples — all of them (the reported avg/peak describe the
-      // whole session, rests included, as a recorded workout would), and the
-      // EFFORT subset outside the bridged rests, which the gates judge.
-      final winBpm = <int>[];
       var effortSum = 0, effortCnt = 0;
-      for (var k = 0; k < n; k++) {
-        if (ts[k] >= start && ts[k] <= end) {
-          winBpm.add(bpm[k]);
-          if (!span.inRest(ts[k])) {
-            effortSum += bpm[k];
-            effortCnt++;
-          }
+      for (var k = lowerBoundInt(ts, start); k < n && ts[k] <= end; k++) {
+        if (!span.inRest(ts[k])) {
+          effortSum += bpm[k];
+          effortCnt++;
         }
       }
-      if (winBpm.isEmpty || effortCnt == 0) continue;
-
-      // The WHOLE window must be genuinely elevated, not just brief floor
-      // crossings that dip-bridging stitched together — require the mean HR to
-      // clear the floor too. (A sedentary afternoon oscillating around the gate
-      // averaged below it; a real bout averages well above.) Judged on the
-      // effort minutes only: a bridged rest is by construction below the gate,
-      // and folding it in would turn one bridged match into NO suggestion where
-      // its two halves used to produce two. With no rests this is the whole
-      // window, exactly as before.
+      if (effortCnt == 0) continue;
       final winMean = effortSum / effortCnt;
       if (winMean < floor) continue;
 
-      // 5: motion confirmation when a continuous motion series was supplied.
+      final stepStats = _stepStatsInWindow(stepByMin, start, end);
+      final surgeCnt = _countSurgesInWindow(surges, start, end);
+
       double? meanMotion;
       var motionCnt = 0;
       if (motionSeries != null) {
         var sum = 0.0;
         var cnt = 0;
         for (final p in motionSeries) {
-          // Same effort-only rule as the HR mean: a sit-down is still.
-          if (p.ts >= start && p.ts <= end && !span.inRest(p.ts)) {
+          if (p.ts < start) continue;
+          if (p.ts > end) break;
+          if (!span.inRest(p.ts)) {
             sum += p.intensity;
             cnt++;
           }
         }
-        // No motion sample inside the window is missing evidence, not a still
-        // wrist: reading it as 0.0 g failed the gate and dropped the bout,
-        // and handed the classifier an intensity nobody measured. Judge the
-        // window on HR alone, as with no motion series at all.
         meanMotion = cnt == 0 ? null : sum / cnt;
         motionCnt = cnt;
         if (meanMotion != null && meanMotion < motionConfirmMean) {
-          // Low-motion but a genuine exercise-like onset — see [onsetRiseBpm].
           final preMean =
               _meanBpmInRange(ts, bpm, start - onsetLookbackS, start);
           final earlyMean = _meanBpmInRange(
@@ -411,67 +524,430 @@ class AutoWorkoutDetector {
               (earlyMean - preMean) < onsetRiseBpm) {
             continue;
           }
+          // Reject marginal stationary stress / posture tachycardia sitting
+          // just above 0.45 HRR when wrist motion failed confirmation.
+          if (winMean < lowMotionHrrFloor) continue;
+          // Reject hot showers: rapid calibrated skin-temp jump to >= 35 °C
+          // with low wrist motion and near-zero step rate.
+          if ((stepStats == null || stepStats.meanSpm < 15.0) &&
+              _isThermalShower(tempSeries, start, end)) {
+            continue;
+          }
         }
       }
 
-      // Past the cap, only measured motion keeps the window — not HR-only
-      // mode, not a window without motion samples, not the onset bypass. Nor
-      // a mean that is not a number, nor one from samples covering under half
-      // the effort: [motionPoints] takes the change since the previous record
-      // whatever the gap between them, so a few samples around a long hole
-      // read as high motion. Written as "keep only if", so NaN fails it.
       final motionKeeps = meanMotion != null &&
           meanMotion.isFinite &&
           meanMotion >= motionConfirmMean &&
           motionCnt * 2 >= effortCnt;
       if (overCap && !motionKeeps) continue;
 
-      var sum = 0;
-      var peak = winBpm.first;
-      for (final v in winBpm) {
-        sum += v;
-        if (v > peak) peak = v;
+      // Reject low-cadence indoor household chores: marginal HR (< 0.52 HRR)
+      // with non-stationary shuffling (15..69 spm) and no structured set/rest
+      // surge cluster.
+      if (stepStats != null &&
+          stepStats.meanSpm >= 15.0 &&
+          stepStats.meanSpm < 70.0 &&
+          winMean < choreCeilingBpm &&
+          surgeCnt < minClusterSurges) {
+        continue;
       }
-      final avg = (sum / winBpm.length).round();
-      final durMin = (end - start) ~/ 60;
 
-      // HYBRID SEAM: type the bout. Default classifier returns "detected".
-      final bout = WorkoutBout(
-        startSec: start,
-        endSec: end,
-        avgBpm: avg.toDouble(),
-        peakBpm: peak.toDouble(),
-        durationS: (end - start).toDouble(),
-      );
-      final feats = meanMotion == null
-          ? null
-          : MotionFeatures(meanIntensity: meanMotion);
-      final sport = classify(bout, feats);
-
-      results.add(DetectedWorkout(
-        startSec: start,
-        endSec: end,
-        avgBpm: avg,
-        peakBpm: peak,
-        durationMin: durMin,
-        sport: sport,
+      out.add(_Candidate(
+        start: start,
+        end: end,
+        rests: span.rests,
+        surgeCount: surgeCnt,
       ));
     }
-    return results;
+    return out;
+  }
+
+  // ── Modality 2: Pulsatile Set/Rest Clusters (Strength / CrossFit / HIIT) ──
+
+  static List<_Surge> _detectEffortSurges(
+    List<int> ts,
+    List<int> bpm,
+    List<MotionPoint> motionSeries,
+    int rhr,
+    int maxBpm,
+  ) {
+    final surgeFloor =
+        math.max(rhr + surgeMinMarginBpm, (rhr + surgeHrrFraction * (maxBpm - rhr)).round());
+    final highHrFloor = (rhr + 0.60 * (maxBpm - rhr)).round();
+
+    final raw = <List<int>>[];
+    int? sStart;
+    var sEnd = 0;
+    var sPeak = 0;
+    int? dipStart;
+
+    void closeSurge() {
+      if (sStart != null && (sEnd - sStart! + 1) >= minSurgeDurationS) {
+        raw.add([sStart!, sEnd, sPeak]);
+      }
+      sStart = null;
+      sPeak = 0;
+      dipStart = null;
+    }
+
+    for (var k = 0; k < ts.length; k++) {
+      if (k > 0 && sStart != null && ts[k] - ts[k - 1] > maxGapS) closeSurge();
+      if (bpm[k] >= surgeFloor) {
+        sStart ??= ts[k];
+        sEnd = ts[k];
+        if (bpm[k] > sPeak) sPeak = bpm[k];
+        dipStart = null;
+      } else if (sStart != null) {
+        dipStart ??= ts[k];
+        if (ts[k] - dipStart! > maxSurgeDipS) closeSurge();
+      }
+    }
+    closeSurge();
+    if (raw.isEmpty) return const [];
+
+    final out = <_Surge>[];
+    for (final r in raw) {
+      final start = r[0], end = r[1], peak = r[2];
+      var mSum = 0.0;
+      var mCnt = 0;
+      for (final p in motionSeries) {
+        if (p.ts < start) continue;
+        if (p.ts > end) break;
+        if (!p.intensity.isFinite) {
+          mCnt = 0;
+          break;
+        }
+        mSum += p.intensity;
+        mCnt++;
+      }
+      if (mCnt < 10) continue;
+      final meanM = mSum / mCnt;
+      if (meanM >= surgeMotionMinG || (peak >= highHrFloor && meanM >= 0.14)) {
+        out.add(_Surge(start, end, peak));
+      }
+    }
+    return out;
+  }
+
+  static List<_Candidate> _detectPulsatileClusters({
+    required List<int> ts,
+    required List<int> bpm,
+    required int rhr,
+    required int maxBpm,
+    required int bridgeFloor,
+    required List<_Surge> surges,
+    required Map<int, int>? stepByMin,
+    required List<SavedWorkoutSpan> savedSpans,
+  }) {
+    if (surges.length < minClusterSurges) return const [];
+    final interSetFloor =
+        (rhr + interSetRestHrrFraction * (maxBpm - rhr)).round();
+
+    // Group adjacent surges across inter-set rests <= 5 min where HR remains in
+    // active recovery.
+    final blocks = <_ClusterBlock>[];
+    var cur = _ClusterBlock(surges.first.start, surges.first.end, 1, surges.first.peakBpm);
+    for (var i = 1; i < surges.length; i++) {
+      final nxt = surges[i];
+      final gap = nxt.start - cur.end;
+      final canLink = gap <= maxInterSetRestS &&
+          (nxt.end - cur.start) <= maxWorkoutMin * 60 &&
+          !savedSpans.any(
+              (s) => _overlaps(cur.start, nxt.end, s.startSec, s.endSec)) &&
+          (gap <= 15 || _restBridgeHolds(ts, bpm, cur.end, nxt.start, interSetFloor));
+      if (canLink) {
+        cur.end = math.max(cur.end, nxt.end);
+        cur.surges += 1;
+        if (nxt.peakBpm > cur.peakBpm) cur.peakBpm = nxt.peakBpm;
+      } else {
+        blocks.add(cur);
+        cur = _ClusterBlock(nxt.start, nxt.end, 1, nxt.peakBpm);
+      }
+    }
+    blocks.add(cur);
+
+    // Keep blocks with at least 2 surges before inter-block station bridging so
+    // an isolated single spike cannot drag a workout boundary 19 min earlier.
+    final multiBlocks = [for (final b in blocks) if (b.surges >= 2) b];
+    if (multiBlocks.isEmpty) return const [];
+
+    final bridged = <_ClusterBlock>[multiBlocks.first];
+    for (var i = 1; i < multiBlocks.length; i++) {
+      final prev = bridged.last;
+      final nxt = multiBlocks[i];
+      final gap = nxt.start - prev.end;
+      if (gap <= clusterBridgeMaxS &&
+          (nxt.end - prev.start) <= maxWorkoutMin * 60 &&
+          !savedSpans.any(
+              (s) => _overlaps(prev.start, nxt.end, s.startSec, s.endSec)) &&
+          _restBridgeHolds(ts, bpm, prev.end, nxt.start, bridgeFloor)) {
+        prev.end = math.max(prev.end, nxt.end);
+        prev.surges += nxt.surges;
+        if (nxt.peakBpm > prev.peakBpm) prev.peakBpm = nxt.peakBpm;
+      } else {
+        bridged.add(nxt);
+      }
+    }
+
+    final highPeakBar = (rhr + 0.68 * (maxBpm - rhr)).round();
+    final out = <_Candidate>[];
+    for (final b in bridged) {
+      if (b.surges < minClusterSurges) continue;
+      if ((b.end - b.start + 1) < minClusterDurationS) continue;
+      if (savedSpans.any((s) => _overlaps(b.start, b.end, s.startSec, s.endSec))) {
+        continue;
+      }
+      final stepStats = _stepStatsInWindow(stepByMin, b.start, b.end);
+      // Exclude continuous moderate walking/errands unless interval peaks hit
+      // high anaerobic HR (HIIT / CrossFit running intervals).
+      if (stepStats != null &&
+          stepStats.meanSpm >= 75.0 &&
+          b.peakBpm < highPeakBar) {
+        continue;
+      }
+      out.add(_Candidate(
+        start: b.start,
+        end: b.end,
+        rests: const [],
+        surgeCount: b.surges,
+      ));
+    }
+    return out;
+  }
+
+  // ── Modality 3: Cadence-Confirmed Brisk Walks ─────────────────────────────
+
+  static List<_Candidate> _detectBriskWalks({
+    required List<int> ts,
+    required List<int> bpm,
+    required int rhr,
+    required int maxBpm,
+    required List<MotionPoint>? motionSeries,
+    required Map<int, int> stepByMin,
+    required List<SavedWorkoutSpan> savedSpans,
+  }) {
+    final mins = stepByMin.keys.toList()..sort();
+    if (mins.length < minWalkDurationMin) return const [];
+
+    final walkHrFloor = rhr +
+        math.max(walkMinMarginBpm, (walkMinHrrFraction * (maxBpm - rhr)).round());
+
+    final runs = <(int, int)>[]; // (startMin, endMin) inclusive
+    int? runStart;
+    int? lastActiveMin;
+
+    void closeRun() {
+      if (runStart != null &&
+          lastActiveMin != null &&
+          (lastActiveMin! - runStart! + 1) >= minWalkDurationMin) {
+        runs.add((runStart!, lastActiveMin!));
+      }
+      runStart = null;
+      lastActiveMin = null;
+    }
+
+    for (final m in mins) {
+      final s = stepByMin[m]!;
+      if (s >= walkActiveMinuteSpm) {
+        if (runStart == null) {
+          runStart = m;
+          lastActiveMin = m;
+        } else if (m - lastActiveMin! <= maxWalkPauseMin + 1) {
+          lastActiveMin = m;
+        } else {
+          closeRun();
+          runStart = m;
+          lastActiveMin = m;
+        }
+      } else if (runStart != null && m - lastActiveMin! > maxWalkPauseMin) {
+        closeRun();
+      }
+    }
+    closeRun();
+    if (runs.isEmpty) return const [];
+
+    final out = <_Candidate>[];
+    for (final (m0, m1) in runs) {
+      final spanMins = m1 - m0 + 1;
+      if (spanMins > maxWorkoutMin) continue;
+      var obs = 0;
+      var active = 0;
+      var stepSum = 0;
+      for (var m = m0; m <= m1; m++) {
+        final v = stepByMin[m];
+        if (v == null) continue;
+        obs++;
+        stepSum += v;
+        if (v >= walkActiveMinuteSpm) active++;
+      }
+      if (obs * 4 < spanMins * 3) continue; // >= 75% minute coverage
+      if (active * 4 < obs * 3) continue; // >= 75% active gait minutes
+      if (stepSum / obs < walkMeanMinSpm) continue;
+
+      final winLo = m0 * 60;
+      final winHi = (m1 + 1) * 60 - 1;
+      final iLo = lowerBoundInt(ts, winLo);
+      if (iLo >= ts.length || ts[iLo] > winHi) continue;
+      var iHi = iLo;
+      var hrSum = 0;
+      var hrCnt = 0;
+      for (var k = iLo; k < ts.length && ts[k] <= winHi; k++) {
+        iHi = k;
+        hrSum += bpm[k];
+        hrCnt++;
+      }
+      if (hrCnt < spanMins * 10) continue;
+      if (hrSum / hrCnt < walkHrFloor) continue;
+
+      final start = ts[iLo];
+      final end = ts[iHi];
+      if ((end - start) < (minWalkDurationMin - 1) * 60) continue;
+      if (savedSpans.any((s) => _overlaps(start, end, s.startSec, s.endSec))) {
+        continue;
+      }
+
+      if (motionSeries != null) {
+        var mSum = 0.0;
+        var mCnt = 0;
+        for (final p in motionSeries) {
+          if (p.ts < start) continue;
+          if (p.ts > end) break;
+          if (p.intensity.isFinite) {
+            mSum += p.intensity;
+            mCnt++;
+          }
+        }
+        if (mCnt >= 60 && (mSum / mCnt) < walkMotionMinG) continue;
+      }
+
+      out.add(_Candidate(
+        start: start,
+        end: end,
+        rests: const [],
+        surgeCount: 0,
+      ));
+    }
+    return out;
+  }
+
+  // ── Feature & Guard Helpers ───────────────────────────────────────────────
+
+  static int _countSurgesInWindow(List<_Surge> surges, int start, int end) {
+    var cnt = 0;
+    for (final s in surges) {
+      if (s.end >= start && s.start <= end) cnt++;
+    }
+    return cnt;
+  }
+
+  static double? _effortMeanMotion(
+      List<MotionPoint>? motionSeries, _Candidate cand) {
+    if (motionSeries == null) return null;
+    var sum = 0.0;
+    var cnt = 0;
+    for (final p in motionSeries) {
+      if (p.ts < cand.start) continue;
+      if (p.ts > cand.end) break;
+      if (!cand.inRest(p.ts)) {
+        sum += p.intensity;
+        cnt++;
+      }
+    }
+    return cnt == 0 ? null : sum / cnt;
+  }
+
+  static _StepStats? _stepStatsInWindow(
+      Map<int, int>? stepByMin, int startSec, int endSec) {
+    if (stepByMin == null || stepByMin.isEmpty || endSec < startSec) return null;
+    final m0 = startSec ~/ 60;
+    final m1 = endSec ~/ 60;
+    final total = m1 - m0 + 1;
+    var obs = 0;
+    var active = 0;
+    var sum = 0;
+    for (var m = m0; m <= m1; m++) {
+      final v = stepByMin[m];
+      if (v == null) continue;
+      obs++;
+      sum += v;
+      if (v >= 80) active++;
+    }
+    if (obs == 0 || obs * 2 < total) return null;
+    return _StepStats(sum / obs, active / obs);
+  }
+
+  static bool _isThermalShower(
+      List<SkinTempPoint>? tempSeries, int startSec, int endSec) {
+    if (tempSeries == null || tempSeries.length < 4) return false;
+    final pre = <double>[];
+    var peak = double.negativeInfinity;
+    var inCnt = 0;
+    final preLo = startSec - 300;
+    final preHi = startSec + 30;
+    final inHi = math.min(endSec, startSec + 900);
+    for (final p in tempSeries) {
+      if (p.ts < preLo) continue;
+      if (p.ts > inHi) break;
+      if (p.ts <= preHi) {
+        pre.add(p.tempC);
+      } else {
+        inCnt++;
+        if (p.tempC > peak) peak = p.tempC;
+      }
+    }
+    if (pre.length < 2 || inCnt < 2 || !peak.isFinite) return false;
+    pre.sort();
+    final mid = pre.length ~/ 2;
+    final preMedian =
+        pre.length.isOdd ? pre[mid] : (pre[mid - 1] + pre[mid]) / 2.0;
+    return peak >= 35.0 && (peak - preMedian) >= 1.2;
+  }
+
+  static double? _motionDutyCycle30s(
+      List<MotionPoint>? motionSeries, int startSec, int endSec) {
+    if (motionSeries == null || endSec <= startSec) return null;
+    final buckets = <int, List<double>>{};
+    for (final p in motionSeries) {
+      if (p.ts < startSec) continue;
+      if (p.ts > endSec) break;
+      if (!p.intensity.isFinite) continue;
+      (buckets[(p.ts - startSec) ~/ 30] ??= <double>[]).add(p.intensity);
+    }
+    if (buckets.length < 4) return null;
+    var active = 0;
+    for (final vals in buckets.values) {
+      final mean = vals.reduce((a, b) => a + b) / vals.length;
+      if (mean >= surgeMotionMinG) active++;
+    }
+    return active / buckets.length;
+  }
+
+  static double? _hrEpochStd30s(
+      List<int> ts, List<int> bpm, int startSec, int endSec) {
+    if (endSec <= startSec) return null;
+    final buckets = <int, List<int>>{};
+    for (var k = lowerBoundInt(ts, startSec);
+        k < ts.length && ts[k] <= endSec;
+        k++) {
+      (buckets[(ts[k] - startSec) ~/ 30] ??= <int>[]).add(bpm[k]);
+    }
+    if (buckets.length < 4) return null;
+    final means = <double>[
+      for (final vals in buckets.values)
+        vals.reduce((a, b) => a + b) / vals.length,
+    ];
+    final mu = means.reduce((a, b) => a + b) / means.length;
+    var sq = 0.0;
+    for (final m in means) {
+      sq += (m - mu) * (m - mu);
+    }
+    return math.sqrt(sq / means.length);
   }
 
   /// Whether the pause between two bouts — from [gapStart] (last sample of
   /// the earlier span) to [gapEnd] (first sample of the later one) — may be
-  /// bridged as a rest inside one workout. Both must hold:
-  ///
-  ///  * OBSERVED: no hole in the record longer than [maxGapS] anywhere in it.
-  ///    The span builder's rule, for the same reason: absence of data is not
-  ///    evidence of continuity — an off-wrist stretch between two efforts says
-  ///    nothing about whether the user was still at it.
-  ///  * NOT RECOVERED: the mean HR strictly inside the pause is at or above
-  ///    [bridgeFloor] (see [restBridgeHrrFraction]).
-  ///
-  /// No samples strictly inside → can't tell → don't bridge.
+  /// bridged as a rest inside one workout.
   static bool _restBridgeHolds(
       List<int> ts, List<int> bpm, int gapStart, int gapEnd, int bridgeFloor) {
     var k = lowerBoundInt(ts, gapStart);
@@ -498,11 +974,9 @@ class AutoWorkoutDetector {
   static double? _meanBpmInRange(
       List<int> ts, List<int> bpm, int lo, int hi) {
     var sum = 0, cnt = 0;
-    for (var k = 0; k < ts.length; k++) {
-      if (ts[k] >= lo && ts[k] < hi) {
-        sum += bpm[k];
-        cnt++;
-      }
+    for (var k = lowerBoundInt(ts, lo); k < ts.length && ts[k] < hi; k++) {
+      sum += bpm[k];
+      cnt++;
     }
     return cnt == 0 ? null : sum / cnt;
   }
@@ -517,6 +991,8 @@ Metric<List<DetectedWorkout>> autoDetectWorkouts({
   int? restingBpm,
   int? maxBpm,
   List<MotionPoint>? motion,
+  List<MinuteStepPoint>? stepMinutes,
+  List<SkinTempPoint>? skinTempC,
   List<SavedWorkoutSpan> savedSpans = const [],
   SportClassifier classify = defaultSportClassifier,
 }) {
@@ -540,30 +1016,72 @@ Metric<List<DetectedWorkout>> autoDetectWorkouts({
     restingBpm: restingBpm,
     maxBpm: maxBpm,
     motion: motion,
+    stepMinutes: stepMinutes,
+    skinTempC: skinTempC,
     savedSpans: savedSpans,
     classify: classify,
   );
+  final inputs = <String>[
+    'hr_1hz',
+    'resting_hr',
+    'motion_1hz',
+    if (stepMinutes != null && stepMinutes.isNotEmpty) 'steps_1min',
+    if (skinTempC != null && skinTempC.isNotEmpty) 'skin_temp_1hz',
+  ];
   return Metric<List<DetectedWorkout>>(
     value: list,
     confidence: list.isEmpty ? 0.0 : 0.6,
     tier: Tier.estimate,
-    inputs_used: const ['hr_1hz', 'resting_hr', 'motion_1hz'],
+    inputs_used: inputs,
     note: 'opt-in workout suggestion (HR ≥ max(RHR+'
         '${AutoWorkoutDetector.elevatedMarginBPM}, RHR+'
-        '${AutoWorkoutDetector.hrrFloorFraction}·HRR) sustained ≥12 min); '
+        '${AutoWorkoutDetector.hrrFloorFraction}·HRR) sustained ≥12 min, '
+        'pulsatile set/rest cluster ≥20 min, or brisk walk ≥20 min); '
         'wrist-HR ESTIMATE, not medical advice',
   );
 }
 
-/// One merged candidate: [start, end] plus the bridged rests inside it, each
-/// an open interval (lastEffortSample, firstEffortSample) — see
-/// [AutoWorkoutDetector.restBridgeMaxS].
 class _Window {
   final int start;
   int end;
   final List<List<int>> rests = [];
   _Window(this.start, this.end);
 
-  /// True when [t] falls strictly inside a bridged rest.
   bool inRest(int t) => rests.any((r) => t > r[0] && t < r[1]);
+}
+
+class _Candidate {
+  final int start;
+  final int end;
+  final List<List<int>> rests;
+  final int surgeCount;
+  const _Candidate({
+    required this.start,
+    required this.end,
+    required this.rests,
+    required this.surgeCount,
+  });
+
+  bool inRest(int t) => rests.any((r) => t > r[0] && t < r[1]);
+}
+
+class _Surge {
+  final int start;
+  final int end;
+  final int peakBpm;
+  const _Surge(this.start, this.end, this.peakBpm);
+}
+
+class _ClusterBlock {
+  final int start;
+  int end;
+  int surges;
+  int peakBpm;
+  _ClusterBlock(this.start, this.end, this.surges, this.peakBpm);
+}
+
+class _StepStats {
+  final double meanSpm;
+  final double activeFraction;
+  const _StepStats(this.meanSpm, this.activeFraction);
 }

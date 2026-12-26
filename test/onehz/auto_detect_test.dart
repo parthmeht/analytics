@@ -297,4 +297,239 @@ void main() {
       expect(_detect(bout(150), motion: enough), hasLength(1));
     });
   });
+
+  group('motionPoints gap safety', () {
+    test('resets post-gap intensity to 0 across a hole > maxGapS and divides by dt inside maxGapS', () {
+      final pts = AutoWorkoutDetector.motionPoints(
+        [100, 101, 111, 300],
+        [1.0, 0.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0, 0.0],
+      );
+      expect(pts, hasLength(4));
+      expect(pts[0].intensity, 0.0);
+      expect(pts[1].intensity, closeTo(1.41421356, 1e-5)); // dt = 1
+      expect(pts[2].intensity, closeTo(1.41421356 / 10.0, 1e-5)); // dt = 10 <= 90
+      expect(pts[3].intensity, 0.0); // dt = 189 > maxGapS (90)
+    });
+  });
+
+  group('false-positive guards (showers, marginal stress, chores)', () {
+    test('rejects hot shower (sharp HR onset + low motion + 0 steps + rapid skinTempC jump >= 35 C)', () {
+      final hr = _Hr()
+        ..flat(0, 1800, 72)
+        ..flat(1800, 2880, 132) // 18 min in hot shower
+        ..flat(2880, 4800, 74);
+      final motion = _motion(0, 4800, 0.05);
+      final steps = [
+        for (var m = 0; m < 80; m++) MinuteStepPoint(m, 0),
+      ];
+      final temp = <SkinTempPoint>[
+        for (var t = 1500; t < 1800; t += 10) SkinTempPoint(t, 33.1),
+        for (var t = 1800; t < 2880; t += 10)
+          SkinTempPoint(t, t < 2040 ? 33.1 + 3.3 * (t - 1800) / 240.0 : 36.4),
+      ];
+      final out = AutoWorkoutDetector.detect(
+        hrTs: hr.ts,
+        hrBpm: hr.bpm,
+        restingBpm: _rhr,
+        maxBpm: _max,
+        motion: motion,
+        stepMinutes: steps,
+        skinTempC: temp,
+        classify: physiologicalSportClassifier,
+      );
+      expect(out, isEmpty);
+    });
+
+    test('preserves genuine indoor cycling (sharp HR onset + low motion + low steps + steady skinTempC)', () {
+      final hr = _Hr()
+        ..flat(0, 1800, 72)
+        ..flat(1800, 3600, 142) // 30 min indoor bike (~0.64 HRR)
+        ..flat(3600, 5400, 74);
+      final motion = _motion(0, 5400, 0.05);
+      final steps = [
+        for (var m = 0; m < 90; m++) MinuteStepPoint(m, 4),
+      ];
+      final temp = <SkinTempPoint>[
+        for (var t = 1500; t < 3600; t += 10) SkinTempPoint(t, 32.9),
+      ];
+      final out = AutoWorkoutDetector.detect(
+        hrTs: hr.ts,
+        hrBpm: hr.bpm,
+        restingBpm: _rhr,
+        maxBpm: _max,
+        motion: motion,
+        stepMinutes: steps,
+        skinTempC: temp,
+        classify: physiologicalSportClassifier,
+      );
+      expect(out, hasLength(1));
+      expect(out.single.sport, 'cycling');
+    });
+
+    test('rejects marginal stationary stress onset (< 0.50 HRR) while keeping vigorous onset (>= 0.50 HRR)', () {
+      // RHR 55, HRmax 190 -> 0.45 HRR = 116 bpm, 0.50 HRR = 123 bpm.
+      final marginalStress = _Hr()
+        ..flat(0, 1800, 72)
+        ..flat(1800, 3000, 117) // clears 116 floor & +45 onset, but < 0.50 HRR (123)
+        ..flat(3000, 4800, 72);
+      expect(
+        _detect(marginalStress, motion: _motion(0, 4800, 0.02)),
+        isEmpty,
+      );
+      expect(
+        _detect(_sharpBout(), motion: _motion(0, 10800, 0.02)),
+        hasLength(1),
+      );
+    });
+
+    test('rejects low-cadence household chores (marginal HR + arm motion + shuffling 35 spm)', () {
+      final chores = _Hr()
+        ..flat(0, 1800, 74)
+        ..flat(1800, 2760, 118) // 16 min at 0.467 HRR
+        ..flat(2760, 4500, 74);
+      final motion = _motion(0, 4500, 0.20);
+      final steps = [
+        for (var m = 0; m < 75; m++)
+          MinuteStepPoint(m, (m >= 30 && m < 46) ? 35 : 2),
+      ];
+      final out = AutoWorkoutDetector.detect(
+        hrTs: chores.ts,
+        hrBpm: chores.bpm,
+        restingBpm: _rhr,
+        maxBpm: _max,
+        motion: motion,
+        stepMinutes: steps,
+        classify: physiologicalSportClassifier,
+      );
+      expect(out, isEmpty);
+    });
+  });
+
+  group('multi-modal workouts (pulsatile strength, brisk walk, coalescing)', () {
+    test('detects and bridges a two-block pulsatile weight-training session into 1 bout', () {
+      final hr = _Hr()..flat(0, 1200, 68);
+      final motion = <MotionPoint>[
+        for (var t = 0; t < 1200; t++) MotionPoint(t, 0.02),
+      ];
+      var t = 1200;
+      // Block 1: 6 sets of 60 s @ 132 bpm / 0.30 g/s + 180 s rest @ 92 bpm / 0.04 g/s (24 min)
+      for (var setIdx = 0; setIdx < 6; setIdx++) {
+        hr.flat(t, t + 60, 132);
+        for (var s = t; s < t + 60; s++) {
+          motion.add(MotionPoint(s, 0.30));
+        }
+        t += 60;
+        if (setIdx < 5) {
+          hr.flat(t, t + 180, 92);
+          for (var s = t; s < t + 180; s++) {
+            motion.add(MotionPoint(s, 0.04));
+          }
+          t += 180;
+        }
+      }
+      // 12-min equipment / station transition where HR stays in active recovery (88 bpm >= 55 + 0.15*135 = 75)
+      hr.flat(t, t + 720, 88);
+      for (var s = t; s < t + 720; s++) {
+        motion.add(MotionPoint(s, 0.05));
+      }
+      t += 720;
+      // Block 2: 4 sets of 60 s @ 134 bpm / 0.28 g/s + 180 s rest @ 90 bpm / 0.04 g/s
+      for (var setIdx = 0; setIdx < 4; setIdx++) {
+        hr.flat(t, t + 60, 134);
+        for (var s = t; s < t + 60; s++) {
+          motion.add(MotionPoint(s, 0.28));
+        }
+        t += 60;
+        if (setIdx < 3) {
+          hr.flat(t, t + 180, 90);
+          for (var s = t; s < t + 180; s++) {
+            motion.add(MotionPoint(s, 0.04));
+          }
+          t += 180;
+        }
+      }
+      final expectedEnd = t - 1;
+      hr.flat(t, t + 1200, 68);
+      for (var s = t; s < t + 1200; s++) {
+        motion.add(MotionPoint(s, 0.02));
+      }
+      final steps = [
+        for (var m = 0; m <= (t + 1200) ~/ 60; m++) MinuteStepPoint(m, 14),
+      ];
+
+      final out = AutoWorkoutDetector.detect(
+        hrTs: hr.ts,
+        hrBpm: hr.bpm,
+        restingBpm: _rhr,
+        maxBpm: _max,
+        motion: motion,
+        stepMinutes: steps,
+        classify: physiologicalSportClassifier,
+      );
+      expect(out, hasLength(1));
+      expect(out.single.startSec, 1200);
+      expect(out.single.endSec, expectedEnd);
+      expect(out.single.sport, 'weight_training');
+    });
+
+    test('detects sustained brisk walk (>=20 min, >=95 spm) below cardio HR floor and types as walking', () {
+      // Walk from minute 20 to minute 48 (28 min) at 104 bpm (< 116 cardio gate), 108 spm with a 1-min crosswalk stop at minute 32.
+      final hr = _Hr()
+        ..flat(0, 1200, 66)
+        ..flat(1200, 2880, 104)
+        ..flat(2880, 4200, 66);
+      final motion = [
+        for (var t = 0; t < 4200; t++)
+          MotionPoint(t, (t >= 1200 && t < 2880) ? 0.22 : 0.02),
+      ];
+      final steps = <MinuteStepPoint>[
+        for (var m = 0; m < 70; m++)
+          MinuteStepPoint(
+            m,
+            (m >= 20 && m < 48) ? (m == 32 ? 15 : 108) : 0,
+          ),
+      ];
+      final out = AutoWorkoutDetector.detect(
+        hrTs: hr.ts,
+        hrBpm: hr.bpm,
+        restingBpm: _rhr,
+        maxBpm: _max,
+        motion: motion,
+        stepMinutes: steps,
+        classify: physiologicalSportClassifier,
+      );
+      expect(out, hasLength(1));
+      expect(out.single.sport, 'walking');
+      expect(out.single.durationMin, inInclusiveRange(27, 28));
+    });
+
+    test('coalesces overlapping modalities on a vigorous run into a single running bout', () {
+      final hr = _Hr()
+        ..flat(0, 1200, 66)
+        ..flat(1200, 3000, 160) // 30 min run (qualifies under sustained cardio AND cadence)
+        ..flat(3000, 4200, 68);
+      final motion = [
+        for (var t = 0; t < 4200; t++)
+          MotionPoint(t, (t >= 1200 && t < 3000) ? 0.45 : 0.02),
+      ];
+      final steps = <MinuteStepPoint>[
+        for (var m = 0; m < 70; m++)
+          MinuteStepPoint(m, (m >= 20 && m < 50) ? 165 : 0),
+      ];
+      final out = AutoWorkoutDetector.detect(
+        hrTs: hr.ts,
+        hrBpm: hr.bpm,
+        restingBpm: _rhr,
+        maxBpm: _max,
+        motion: motion,
+        stepMinutes: steps,
+        classify: physiologicalSportClassifier,
+      );
+      expect(out, hasLength(1));
+      expect(out.single.sport, 'running');
+    });
+  });
 }
+
