@@ -530,6 +530,52 @@ void main() {
       expect(out, hasLength(1));
       expect(out.single.sport, 'running');
     });
+
+    test('low-step elevated-HR bout without motion series does not classify as cycling', () {
+      final hr = _Hr()
+        ..flat(0, 1800, 72)
+        ..flat(1800, 3600, 142) // 30 min elevated HR (~0.64 HRR)
+        ..flat(3600, 5400, 74);
+      final steps = [
+        for (var m = 0; m < 90; m++) MinuteStepPoint(m, 4),
+      ];
+      final out = AutoWorkoutDetector.detect(
+        hrTs: hr.ts,
+        hrBpm: hr.bpm,
+        restingBpm: _rhr,
+        maxBpm: _max,
+        motion: null,
+        stepMinutes: steps,
+        classify: physiologicalSportClassifier,
+      );
+      expect(out, hasLength(1));
+      expect(out.single.sport, 'detected');
+    });
+
+    test('rejects 20-minute walk span when 5 step minutes are missing (obs == 15 < 20)', () {
+      // Minutes 20..39 span 20 minutes, with 5 missing minutes (15 observed).
+      // Missing minutes at 22, 26, 30, 34, 38 are isolated single-minute gaps so
+      // active minutes still link into a single 20-minute run (spanMins == 20).
+      final missing = {22, 26, 30, 34, 38};
+      final hr = _Hr()
+        ..flat(0, 1200, 66)
+        ..flat(1200, 2400, 104) // 104 >= walkHrFloor (82), < cardio floor (116)
+        ..flat(2400, 3600, 66);
+      final steps = <MinuteStepPoint>[
+        for (var m = 0; m < 60; m++)
+          if (!missing.contains(m))
+            MinuteStepPoint(m, (m >= 20 && m <= 39) ? 108 : 0),
+      ];
+      final out = AutoWorkoutDetector.detect(
+        hrTs: hr.ts,
+        hrBpm: hr.bpm,
+        restingBpm: _rhr,
+        maxBpm: _max,
+        stepMinutes: steps,
+        classify: physiologicalSportClassifier,
+      );
+      expect(out, isEmpty);
+    });
   });
 }
 

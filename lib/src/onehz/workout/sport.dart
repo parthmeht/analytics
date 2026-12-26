@@ -120,7 +120,7 @@ String defaultSportClassifier(WorkoutBout bout, MotionFeatures? feats) =>
 ///   * `'general_workout'` / `'detected'` — honest fallbacks when features are
 ///     ambiguous or absent (never guesses gait without a step counter).
 String physiologicalSportClassifier(WorkoutBout bout, MotionFeatures? feats) {
-  if (feats != null && !feats.meanIntensity.isFinite) return defaultSportLabel;
+  final hasMotion = feats != null && feats.meanIntensity.isFinite;
   final cad = (feats?.meanCadenceSpm != null && feats!.meanCadenceSpm!.isFinite)
       ? feats.meanCadenceSpm
       : null;
@@ -152,7 +152,7 @@ String physiologicalSportClassifier(WorkoutBout bout, MotionFeatures? feats) {
   }
 
   // 3. Cycling: sustained aerobic HR + steady wrist on handlebars + low steps.
-  if (feats != null &&
+  if (hasMotion &&
       feats.meanIntensity < 0.14 &&
       (cad == null || cad < 25.0) &&
       (mHrr ?? 0.0) >= 0.45 &&
@@ -181,7 +181,7 @@ String physiologicalSportClassifier(WorkoutBout bout, MotionFeatures? feats) {
   // 6. Honest fallback: confirmed high-motion aerobic session whose exact sport
   // cannot be isolated from 1 Hz wrist amplitude alone (e.g. court sport, or a
   // strap with no hardware pedometer).
-  if (feats != null && feats.meanIntensity >= 0.15 && (mHrr ?? 0.0) >= 0.45) {
+  if (hasMotion && feats.meanIntensity >= 0.15 && (mHrr ?? 0.0) >= 0.45) {
     return 'general_workout';
   }
 

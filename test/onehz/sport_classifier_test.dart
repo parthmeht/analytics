@@ -129,5 +129,29 @@ void main() {
         'detected',
       );
     });
+
+    test('abstains to detected (not cycling) when motion is NaN even with near-zero cadence and aerobic HR', () {
+      final label = physiologicalSportClassifier(
+        _bout(avgBpm: 142, peakBpm: 160, surgeCount: 0),
+        const MotionFeatures(
+          meanIntensity: double.nan,
+          meanCadenceSpm: 4,
+          cadenceActiveFraction: 0.0,
+        ),
+      );
+      expect(label, 'detected');
+    });
+
+    test('still classifies running from sustained step cadence when motion is NaN', () {
+      final label = physiologicalSportClassifier(
+        _bout(avgBpm: 158, peakBpm: 176),
+        const MotionFeatures(
+          meanIntensity: double.nan,
+          meanCadenceSpm: 162,
+          cadenceActiveFraction: 0.90,
+        ),
+      );
+      expect(label, 'running');
+    });
   });
 }

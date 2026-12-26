@@ -376,7 +376,7 @@ class AutoWorkoutDetector {
       final feats = (meanMotion == null && stepStats == null)
           ? null
           : MotionFeatures(
-              meanIntensity: meanMotion ?? 0.0,
+              meanIntensity: meanMotion ?? double.nan,
               meanCadenceSpm: stepStats?.meanSpm,
               cadenceActiveFraction: stepStats?.activeFraction,
               motionDutyCycle: duty,
@@ -781,6 +781,7 @@ class AutoWorkoutDetector {
         stepSum += v;
         if (v >= walkActiveMinuteSpm) active++;
       }
+      if (obs < minWalkDurationMin) continue; // >= 20 observed step minutes
       if (obs * 4 < spanMins * 3) continue; // >= 75% minute coverage
       if (active * 4 < obs * 3) continue; // >= 75% active gait minutes
       if (stepSum / obs < walkMeanMinSpm) continue;
