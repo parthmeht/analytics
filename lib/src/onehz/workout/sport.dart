@@ -113,7 +113,8 @@ String defaultSportClassifier(WorkoutBout bout, MotionFeatures? feats) =>
 ///     et al. 2018, Br J Sports Med 52:776-788: ~100 spm moderate walking,
 ///     >= 135 spm walk-to-run transition) when hardware step cadence is measured.
 ///   * `'cycling'` — sustained aerobic %HRR (Karvonen 1957) with stationary
-///     handlebar wrist posture (< 0.14 g/s) and near-zero step rate.
+///     handlebar wrist posture (< 0.14 g/s, or low 30 s duty cycle < 0.45 with
+///     mean < 0.20 g/s and non-ambulatory step ticks) and low step rate.
 ///   * `'hiit'` / `'weight_training'` — pulsatile work/rest surge clusters
 ///     separated by peak/mean %HRR intensity and HR oscillation (`ESTIMATE`
 ///     engineering cut-points).
@@ -152,11 +153,21 @@ String physiologicalSportClassifier(WorkoutBout bout, MotionFeatures? feats) {
   }
 
   // 3. Cycling: sustained aerobic HR + steady wrist on handlebars + low steps.
-  if (hasMotion &&
+  // Allow indoor cycling with brief standing climbs / bottle grabs (mean < 0.20,
+  // duty < 0.45) and handlebar vibration ticks (cad < 45, cadActive < 0.25)
+  // even when climb intervals register effort surges.
+  final isSteadyCycling = hasMotion &&
       feats.meanIntensity < 0.14 &&
       (cad == null || cad < 25.0) &&
       (mHrr ?? 0.0) >= 0.45 &&
-      bout.surgeCount < 4) {
+      bout.surgeCount < 4;
+  final isHandlebarCycling = hasMotion &&
+      duty != null &&
+      duty < 0.45 &&
+      feats.meanIntensity < 0.20 &&
+      (cad == null || (cad < 45.0 && cadActive < 0.25)) &&
+      (mHrr ?? 0.0) >= 0.50;
+  if (isSteadyCycling || isHandlebarCycling) {
     return 'cycling';
   }
 

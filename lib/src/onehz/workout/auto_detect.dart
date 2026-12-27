@@ -163,7 +163,7 @@ class AutoWorkoutDetector {
   static const int maxInterSetRestS = 5 * 60;
   static const int minClusterSurges = 4;
   static const int minClusterDurationS = 20 * 60;
-  static const double surgeHrrFraction = 0.35;
+  static const double surgeHrrFraction = 0.45;
   static const int surgeMinMarginBpm = 25;
   static const double interSetRestHrrFraction = 0.18;
   static const double surgeMotionMinG = 0.18;
@@ -292,6 +292,7 @@ class AutoWorkoutDetector {
           rhr: rhr,
           maxBpm: maxBpm,
           bridgeFloor: bridgeFloor,
+          motionSeries: motionSeries,
           surges: surges,
           stepByMin: stepByMin,
           savedSpans: savedSpans,
@@ -310,21 +311,56 @@ class AutoWorkoutDetector {
 
     if (candidates.isEmpty) return const [];
 
-    // Coalesce overlapping detections across modalities so a single workout
-    // qualifying under more than one physiological signature (e.g. a fast run
-    // or high-HR interval session) emits exactly one suggestion.
-    candidates.sort((a, b) {
+    // When a Modality 1 sustained-cardio bout overlaps a wider Modality 2
+    // pulsatile cluster, prefer the tighter Modality 1 boundaries (so low-HR
+    // warm-up/cooldown tails and post-workout walking/shower motion from
+    // Modality 2 do not bloat crisp cardio bouts) while preserving surgeCount.
+    final sustained = [
+      for (final c in candidates)
+        if (c.modality == _Modality.sustained) c,
+    ];
+    final kept = <_Candidate>[...sustained];
+    for (final c in candidates) {
+      if (c.modality == _Modality.sustained) continue;
+      if (c.modality == _Modality.pulsatile) {
+        var matched = false;
+        for (var j = 0; j < kept.length; j++) {
+          final s = kept[j];
+          if (s.modality != _Modality.sustained) continue;
+          if (_overlaps(s.start, s.end, c.start, c.end)) {
+            matched = true;
+            if (c.surgeCount > s.surgeCount) {
+              kept[j] = _Candidate(
+                start: s.start,
+                end: s.end,
+                rests: s.rests,
+                surgeCount: c.surgeCount,
+                modality: s.modality,
+              );
+            }
+          }
+        }
+        if (matched) continue;
+      }
+      kept.add(c);
+    }
+
+    // Coalesce remaining overlapping detections across modalities so a single
+    // workout qualifying under more than one physiological signature (e.g. a
+    // fast run) emits exactly one suggestion.
+    kept.sort((a, b) {
       final c = a.start.compareTo(b.start);
       return c != 0 ? c : a.end.compareTo(b.end);
     });
-    final coalesced = <_Candidate>[candidates.first];
-    for (var i = 1; i < candidates.length; i++) {
+    final coalesced = <_Candidate>[kept.first];
+    for (var i = 1; i < kept.length; i++) {
       final prev = coalesced.last;
-      final cur = candidates[i];
+      final cur = kept[i];
       if (cur.start <= prev.end) {
         final newEnd = math.max(prev.end, cur.end);
-        final keepRests =
-            (prev.start <= cur.start && prev.end >= cur.end) ? prev.rests : const <List<int>>[];
+        final keepRests = (prev.start <= cur.start && prev.end >= cur.end)
+            ? prev.rests
+            : const <List<int>>[];
         coalesced[coalesced.length - 1] = _Candidate(
           start: prev.start,
           end: newEnd,
@@ -333,6 +369,10 @@ class AutoWorkoutDetector {
             math.max(prev.surgeCount, cur.surgeCount),
             _countSurgesInWindow(surges, prev.start, newEnd),
           ),
+          modality: prev.modality == _Modality.sustained ||
+                  cur.modality == _Modality.sustained
+              ? _Modality.sustained
+              : prev.modality,
         );
       } else {
         coalesced.add(cur);
@@ -476,6 +516,7 @@ class AutoWorkoutDetector {
     final lowMotionHrrFloor =
         rhr + (lowMotionOnsetMinHrrFraction * (maxBpm - rhr)).round();
     final choreCeilingBpm = rhr + (0.52 * (maxBpm - rhr)).round();
+    final chorePeakBar = rhr + (0.78 * (maxBpm - rhr)).round();
 
     final out = <_Candidate>[];
     for (final span in merged) {
@@ -485,11 +526,12 @@ class AutoWorkoutDetector {
         continue;
       }
 
-      var effortSum = 0, effortCnt = 0;
+      var effortSum = 0, effortCnt = 0, effortPeak = 0;
       for (var k = lowerBoundInt(ts, start); k < n && ts[k] <= end; k++) {
         if (!span.inRest(ts[k])) {
           effortSum += bpm[k];
           effortCnt++;
+          if (bpm[k] > effortPeak) effortPeak = bpm[k];
         }
       }
       if (effortCnt == 0) continue;
@@ -543,13 +585,13 @@ class AutoWorkoutDetector {
       if (overCap && !motionKeeps) continue;
 
       // Reject low-cadence indoor household chores: marginal HR (< 0.52 HRR)
-      // with non-stationary shuffling (15..69 spm) and no structured set/rest
-      // surge cluster.
+      // with non-stationary shuffling (15..69 spm) unless there is both a
+      // structured set/rest surge cluster and vigorous anaerobic peak (>= 0.78 HRR).
       if (stepStats != null &&
           stepStats.meanSpm >= 15.0 &&
           stepStats.meanSpm < 70.0 &&
           winMean < choreCeilingBpm &&
-          surgeCnt < minClusterSurges) {
+          (surgeCnt < minClusterSurges || effortPeak < chorePeakBar)) {
         continue;
       }
 
@@ -558,6 +600,7 @@ class AutoWorkoutDetector {
         end: end,
         rests: span.rests,
         surgeCount: surgeCnt,
+        modality: _Modality.sustained,
       ));
     }
     return out;
@@ -636,6 +679,7 @@ class AutoWorkoutDetector {
     required int rhr,
     required int maxBpm,
     required int bridgeFloor,
+    required List<MotionPoint> motionSeries,
     required List<_Surge> surges,
     required Map<int, int>? stepByMin,
     required List<SavedWorkoutSpan> savedSpans,
@@ -691,6 +735,9 @@ class AutoWorkoutDetector {
     }
 
     final highPeakBar = (rhr + 0.68 * (maxBpm - rhr)).round();
+    final choreCeilingBpm = rhr + (0.52 * (maxBpm - rhr)).round();
+    final chorePeakBar = rhr + (0.78 * (maxBpm - rhr)).round();
+    final hrr = maxBpm - rhr;
     final out = <_Candidate>[];
     for (final b in bridged) {
       if (b.surges < minClusterSurges) continue;
@@ -698,12 +745,44 @@ class AutoWorkoutDetector {
       if (savedSpans.any((s) => _overlaps(b.start, b.end, s.startSec, s.endSec))) {
         continue;
       }
+      var hrSum = 0;
+      var hrCnt = 0;
+      var clusterPeak = b.peakBpm;
+      for (var k = lowerBoundInt(ts, b.start); k < ts.length && ts[k] <= b.end; k++) {
+        hrSum += bpm[k];
+        hrCnt++;
+        if (bpm[k] > clusterPeak) clusterPeak = bpm[k];
+      }
+      if (hrCnt == 0) continue;
+      final clusterMeanBpm = hrSum / hrCnt;
+      final clusterMeanHrr = hrr > 0 ? (clusterMeanBpm - rhr) / hrr : 0.0;
+      final clusterPeakHrr = hrr > 0 ? (clusterPeak - rhr) / hrr : 0.0;
+
       final stepStats = _stepStatsInWindow(stepByMin, b.start, b.end);
       // Exclude continuous moderate walking/errands unless interval peaks hit
       // high anaerobic HR (HIIT / CrossFit running intervals).
       if (stepStats != null &&
           stepStats.meanSpm >= 75.0 &&
-          b.peakBpm < highPeakBar) {
+          clusterPeak < highPeakBar) {
+        continue;
+      }
+      // Exclude low-cadence indoor household chores (shuffling 15..74 spm) at
+      // sub-aerobic average and non-vigorous peak HR.
+      if (stepStats != null &&
+          stepStats.meanSpm >= 15.0 &&
+          stepStats.meanSpm < 75.0 &&
+          clusterMeanBpm < choreCeilingBpm &&
+          clusterPeak < chorePeakBar) {
+        continue;
+      }
+      // Even without step counts, reject continuous wrist motion (>50% active
+      // 30 s epochs) whose average and peak HR remain below workout thresholds,
+      // while preserving rest-punctuated lifting (low duty cycle).
+      final duty = _motionDutyCycle30s(motionSeries, b.start, b.end);
+      if (duty != null &&
+          duty > 0.50 &&
+          clusterMeanHrr < hrrFloorFraction &&
+          clusterPeakHrr < 0.75) {
         continue;
       }
       out.add(_Candidate(
@@ -711,6 +790,7 @@ class AutoWorkoutDetector {
         end: b.end,
         rests: const [],
         surgeCount: b.surges,
+        modality: _Modality.pulsatile,
       ));
     }
     return out;
@@ -827,6 +907,7 @@ class AutoWorkoutDetector {
         end: end,
         rests: const [],
         surgeCount: 0,
+        modality: _Modality.walk,
       ));
     }
     return out;
@@ -1051,16 +1132,20 @@ class _Window {
   bool inRest(int t) => rests.any((r) => t > r[0] && t < r[1]);
 }
 
+enum _Modality { sustained, pulsatile, walk }
+
 class _Candidate {
   final int start;
   final int end;
   final List<List<int>> rests;
   final int surgeCount;
+  final _Modality modality;
   const _Candidate({
     required this.start,
     required this.end,
     required this.rests,
     required this.surgeCount,
+    required this.modality,
   });
 
   bool inRest(int t) => rests.any((r) => t > r[0] && t < r[1]);

@@ -576,6 +576,264 @@ void main() {
       );
       expect(out, isEmpty);
     });
+
+    test('rejects low-intensity household chores/errands emitted by pulsatile clusters (Dec 22 analogue)', () {
+      // rhr=54, max=186 (HRR=132):
+      // - 0.35 HRR = 100 bpm (old surge floor fired on chores)
+      // - 0.45 HRR = 113 bpm
+      // - 0.52 HRR = 123 bpm (chore ceiling)
+      // - 0.78 HRR = 157 bpm (chore peak bar)
+      // Two 2-surge blocks (each burst 60 s @ 136..146 bpm / 0.28 g/s, 3 min
+      // inter-burst tidying @ 106 bpm / 0.20 g/s) bridged by 14 min of light
+      // chores (106 bpm, duty > 0.50, cad = 42 spm): ~32 min, mHrr ≈ 0.44, pHrr ≈ 0.70.
+      final hr = _Hr()..flat(0, 900, 72);
+      final motion = <MotionPoint>[
+        for (var t = 0; t < 900; t++) MotionPoint(t, 0.02),
+      ];
+      var t = 900;
+      void burst(int peakBpm) {
+        hr.flat(t, t + 60, peakBpm);
+        for (var s = t; s < t + 60; s++) {
+          motion.add(MotionPoint(s, 0.28));
+        }
+        t += 60;
+      }
+      void tidy(int durS, int bpm) {
+        for (var s = 0; s < durS; s++) {
+          hr.ts.add(t + s);
+          hr.bpm.add(bpm);
+          motion.add(MotionPoint(t + s, (s % 120) < 75 ? 0.22 : 0.12));
+        }
+        t += durS;
+      }
+      // Block 1 (2 surges separated by 3 min)
+      burst(146);
+      tidy(180, 98);
+      burst(134);
+      // 14-min inter-block tidying (< 100 old surgeFloor, well above 74 bridge floor)
+      tidy(840, 96);
+      // Block 2 (2 surges separated by 3 min)
+      burst(134);
+      tidy(180, 98);
+      burst(136);
+      final endChores = t;
+      hr.flat(t, t + 900, 72);
+      for (var s = t; s < t + 900; s++) {
+        motion.add(MotionPoint(s, 0.02));
+      }
+      final steps = [
+        for (var m = 0; m < (t + 900) ~/ 60; m++)
+          MinuteStepPoint(m, (m >= 15 && m < endChores ~/ 60) ? 42 : 2),
+      ];
+
+      // With step counts (42 spm chores) -> rejected.
+      expect(
+        AutoWorkoutDetector.detect(
+          hrTs: hr.ts,
+          hrBpm: hr.bpm,
+          restingBpm: 54,
+          maxBpm: 186,
+          motion: motion,
+          stepMinutes: steps,
+          classify: physiologicalSportClassifier,
+        ),
+        isEmpty,
+      );
+      // Even without step counts (continuous duty > 0.50, mHrr < 0.45, pHrr < 0.75) -> rejected.
+      expect(
+        AutoWorkoutDetector.detect(
+          hrTs: hr.ts,
+          hrBpm: hr.bpm,
+          restingBpm: 54,
+          maxBpm: 186,
+          motion: motion,
+          classify: physiologicalSportClassifier,
+        ),
+        isEmpty,
+      );
+    });
+
+    test('rejects low-cadence sustained chores even with >=4 sub-vigorous surges', () {
+      // rhr=54, max=186 (HRR=132): floor=113, choreCeiling=123 (0.52 HRR), chorePeak=157 (0.78 HRR).
+      // Sustained window with 4 distinct surges peaking at 142 bpm (0.667 HRR < 0.78)
+      // separated by 30 s dips to 95 bpm (breaks surge > 20 s, keeps sustained span <= 90 s).
+      // Mean HR ≈ 117 (0.477 HRR < 0.52), cad = 45 spm.
+      final hr = _Hr()..flat(0, 1200, 72);
+      final motion = <MotionPoint>[
+        for (var t = 0; t < 1200; t++) MotionPoint(t, 0.02),
+      ];
+      var t = 1200;
+      for (var i = 0; i < 4; i++) {
+        hr.flat(t, t + 60, 142); // clear surge (0.67 HRR)
+        for (var s = t; s < t + 60; s++) {
+          motion.add(MotionPoint(s, 0.25));
+        }
+        t += 60;
+        if (i < 3) {
+          hr.flat(t, t + 30, 95); // 30 s dip splits surges without closing Modality 1 span
+          hr.flat(t + 30, t + 330, 114); // stays above cardio floor 113
+          for (var s = t; s < t + 330; s++) {
+            motion.add(MotionPoint(s, 0.18));
+          }
+          t += 330;
+        }
+      }
+      final endChores = t;
+      hr.flat(t, t + 1200, 72);
+      for (var s = t; s < t + 1200; s++) {
+        motion.add(MotionPoint(s, 0.02));
+      }
+      final steps = [
+        for (var m = 0; m < (t + 1200) ~/ 60; m++)
+          MinuteStepPoint(m, (m >= 20 && m < endChores ~/ 60) ? 45 : 2),
+      ];
+
+      expect(
+        AutoWorkoutDetector.detect(
+          hrTs: hr.ts,
+          hrBpm: hr.bpm,
+          restingBpm: 54,
+          maxBpm: 186,
+          motion: motion,
+          stepMinutes: steps,
+          classify: physiologicalSportClassifier,
+        ),
+        isEmpty,
+      );
+    });
+
+    test('prefers tighter Modality 1 boundaries over a wider Modality 2 tail (Dec 26 cycling analogue)', () {
+      // rhr=54, max=186 (HRR=132): floor=113, restBridge=74.
+      // 9-min warm-up with 2 surges (0.30 g/s, 122 bpm) -> 50-min core indoor
+      // cycling (avg ~146, peak 177, steady 0.06 g/s with brief standing climbs
+      // separated by 30 s dips so Modality 2 bridges warm-up + bike + cooldown)
+      // -> 26-min post-workout walk/shower with 2 surges (122 bpm, 0.45 g/s).
+      final hr = _Hr()..flat(0, 900, 70);
+      final motion = <MotionPoint>[
+        for (var t = 0; t < 900; t++) MotionPoint(t, 0.02),
+      ];
+      // Warm-up: 2 surges separated by 3 min at 90 bpm
+      hr
+        ..flat(900, 960, 122)
+        ..flat(960, 1140, 90)
+        ..flat(1140, 1200, 122)
+        ..flat(1200, 1440, 92);
+      for (var t = 900; t < 1440; t++) {
+        motion.add(MotionPoint(t, (t < 960 || (t >= 1140 && t < 1200)) ? 0.30 : 0.05));
+      }
+      // Core bike: 1440..4440 (50 min)
+      final bikeStart = 1440;
+      for (var i = 0; i < 5; i++) {
+        final seg = bikeStart + i * 600;
+        // 470s seated (142 bpm, 0.06 g/s) + 30s ease-off (95 bpm, 0.06 g/s)
+        // + 100s standing climb (170/177 bpm, 0.30 g/s) so meanMotion ≈ 0.10, duty < 0.45.
+        hr.flat(seg, seg + 470, 142);
+        hr.flat(seg + 470, seg + 500, 95);
+        hr.flat(seg + 500, seg + 600, i == 4 ? 177 : 170);
+        for (var t = seg; t < seg + 600; t++) {
+          motion.add(MotionPoint(t, t < seg + 500 ? 0.06 : 0.30));
+        }
+      }
+      final bikeEnd = 4439;
+      // Post-workout cooldown/walk: 26 min (4440..6000) with 2 surges within bridge range
+      hr
+        ..flat(4440, 4680, 92)
+        ..flat(4680, 4740, 122)
+        ..flat(4740, 4920, 95)
+        ..flat(4920, 4980, 122)
+        ..flat(4980, 6000, 88)
+        ..flat(6000, 6900, 70);
+      for (var t = 4440; t < 6900; t++) {
+        motion.add(MotionPoint(
+            t,
+            t < 6000
+                ? ((t >= 4680 && t < 4740) || (t >= 4920 && t < 4980) ? 0.50 : 0.35)
+                : 0.02));
+      }
+      final steps = [
+        for (var m = 0; m < 6900 ~/ 60; m++)
+          MinuteStepPoint(m, (m >= 24 && m < 74) ? 33 : 20),
+      ];
+
+      final out = AutoWorkoutDetector.detect(
+        hrTs: hr.ts,
+        hrBpm: hr.bpm,
+        restingBpm: 54,
+        maxBpm: 186,
+        motion: motion,
+        stepMinutes: steps,
+        classify: physiologicalSportClassifier,
+      );
+      expect(out, hasLength(1));
+      // Tight Modality 1 bounds (not bloated back to 900 or out to 4979).
+      expect(out.single.startSec, bikeStart);
+      expect(out.single.endSec, bikeEnd);
+      expect(out.single.sport, 'cycling');
+    });
+
+    test('preserves overlapping Modality 2 surgeCount on tight Modality 1 bounds (Dec 23 HIIT analogue)', () {
+      // rhr=55, max=186 (HRR=131): floor=114, restBridge=75.
+      // 40-min sustained high-motion bout (avg ~135, peak 172, duty > 0.80)
+      // preceded/followed by cooldown surges. Core window has <4 surges (continuous
+      // high HR merges into 1 surge), while overlapping pulsatile cluster has >=4.
+      final hr = _Hr()..flat(0, 900, 72);
+      final motion = <MotionPoint>[
+        for (var t = 0; t < 900; t++) MotionPoint(t, 0.02),
+      ];
+      // Warm-up: 2 surges before sustained bout
+      hr
+        ..flat(900, 960, 122)
+        ..flat(960, 1140, 88)
+        ..flat(1140, 1200, 122)
+        ..flat(1200, 1380, 90);
+      for (var t = 900; t < 1380; t++) {
+        motion.add(MotionPoint(t, (t < 960 || (t >= 1140 && t < 1200)) ? 0.35 : 0.08));
+      }
+      // Core HIIT: 1380..3780 (40 min), continuous high HR (>= 120, avg 135, peak 172) & duty = 1.0
+      final coreStart = 1380;
+      for (var i = 0; i < 4; i++) {
+        final seg = coreStart + i * 600;
+        hr.flat(seg, seg + 300, i == 3 ? 172 : 150);
+        hr.flat(seg + 300, seg + 600, 120);
+        for (var t = seg; t < seg + 600; t++) {
+          motion.add(MotionPoint(t, 0.38));
+        }
+      }
+      final coreEnd = 3779;
+      // Cooldown: 2 surges after sustained bout (within 19 min bridge)
+      hr
+        ..flat(3780, 4080, 94)
+        ..flat(4080, 4140, 122)
+        ..flat(4140, 4320, 94)
+        ..flat(4320, 4380, 122)
+        ..flat(4380, 5400, 72);
+      for (var t = 3780; t < 5400; t++) {
+        motion.add(MotionPoint(
+            t,
+            ((t >= 4080 && t < 4140) || (t >= 4320 && t < 4380)) ? 0.35 : 0.05));
+      }
+      final steps = [
+        for (var m = 0; m < 5400 ~/ 60; m++) MinuteStepPoint(m, 48),
+      ];
+
+      final seen = <WorkoutBout>[];
+      final out = AutoWorkoutDetector.detect(
+        hrTs: hr.ts,
+        hrBpm: hr.bpm,
+        restingBpm: 55,
+        maxBpm: 186,
+        motion: motion,
+        stepMinutes: steps,
+        classify: (b, f) {
+          seen.add(b);
+          return physiologicalSportClassifier(b, f);
+        },
+      );
+      expect(out, hasLength(1));
+      expect(out.single.startSec, coreStart);
+      expect(out.single.endSec, coreEnd);
+      expect(seen.single.surgeCount, greaterThanOrEqualTo(4));
+      expect(out.single.sport, 'hiit');
+    });
   });
 }
-

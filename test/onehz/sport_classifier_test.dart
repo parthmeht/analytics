@@ -153,5 +153,58 @@ void main() {
       );
       expect(label, 'running');
     });
+
+    test('classifies indoor cycling with brief standing climbs and handlebar vibration ticks as cycling', () {
+      // Dec 26 real WHOOP replay: avg 145.9, peak 177, rhr 54, max 186 (mHrr 0.696, pHrr 0.932).
+      final label = physiologicalSportClassifier(
+        _bout(
+          avgBpm: 145.9,
+          peakBpm: 177,
+          durationS: 3000,
+          restingBpm: 54,
+          maxBpm: 186,
+          surgeCount: 5,
+        ),
+        const MotionFeatures(
+          meanIntensity: 0.147,
+          meanCadenceSpm: 33.2,
+          cadenceActiveFraction: 0.10,
+          motionDutyCycle: 0.277,
+          hrStdBpm: 16.2,
+        ),
+      );
+      expect(label, 'cycling');
+    });
+
+    test('does not misclassify active-cadence or sub-aerobic bouts as handlebar cycling', () {
+      // Active step fraction >= 0.25 -> not cycling.
+      expect(
+        physiologicalSportClassifier(
+          _bout(avgBpm: 145.9, peakBpm: 177, restingBpm: 54, maxBpm: 186, surgeCount: 5),
+          const MotionFeatures(
+            meanIntensity: 0.15,
+            meanCadenceSpm: 35,
+            cadenceActiveFraction: 0.30,
+            motionDutyCycle: 0.30,
+            hrStdBpm: 16.0,
+          ),
+        ),
+        isNot('cycling'),
+      );
+      // mHrr < 0.50 -> not handlebar cycling (meanIntensity >= 0.14).
+      expect(
+        physiologicalSportClassifier(
+          _bout(avgBpm: 118, peakBpm: 150, restingBpm: 54, maxBpm: 186, surgeCount: 4),
+          const MotionFeatures(
+            meanIntensity: 0.16,
+            meanCadenceSpm: 20,
+            cadenceActiveFraction: 0.05,
+            motionDutyCycle: 0.30,
+            hrStdBpm: 12.0,
+          ),
+        ),
+        isNot('cycling'),
+      );
+    });
   });
 }
