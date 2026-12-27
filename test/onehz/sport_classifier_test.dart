@@ -206,5 +206,71 @@ void main() {
         isNot('cycling'),
       );
     });
+
+    test('classifies high-HR-oscillation high-duty non-gait intervals as hiit even with <4 surges', () {
+      // Dec 23 real WHOOP replay: avg 135.0, peak 172, rhr 55, max 186 (mHrr 0.611, pHrr 0.893).
+      final label = physiologicalSportClassifier(
+        _bout(
+          avgBpm: 135.0,
+          peakBpm: 172,
+          durationS: 2400,
+          restingBpm: 55,
+          maxBpm: 186,
+          surgeCount: 2,
+        ),
+        const MotionFeatures(
+          meanIntensity: 0.374,
+          meanCadenceSpm: 48.6,
+          cadenceActiveFraction: 0.0,
+          motionDutyCycle: 0.951,
+          hrStdBpm: 16.4,
+        ),
+      );
+      expect(label, 'hiit');
+    });
+
+    test('keeps steady-HR or higher-cadence high-duty bouts as general_workout', () {
+      // Low hrStd (8.0) with <4 surges -> general_workout.
+      expect(
+        physiologicalSportClassifier(
+          _bout(
+            avgBpm: 135.0,
+            peakBpm: 172,
+            restingBpm: 55,
+            maxBpm: 186,
+            surgeCount: 1,
+          ),
+          const MotionFeatures(
+            meanIntensity: 0.374,
+            meanCadenceSpm: 48.6,
+            cadenceActiveFraction: 0.0,
+            motionDutyCycle: 0.951,
+            hrStdBpm: 8.0,
+          ),
+        ),
+        'general_workout',
+      );
+      // High hrStd (16.4) but cad >= 80 spm with duty > 0.80 and <4 surges -> general_workout.
+      expect(
+        physiologicalSportClassifier(
+          _bout(
+            avgBpm: 135.0,
+            peakBpm: 172,
+            restingBpm: 55,
+            maxBpm: 186,
+            surgeCount: 2,
+          ),
+          const MotionFeatures(
+            meanIntensity: 0.374,
+            meanCadenceSpm: 82.0,
+            cadenceActiveFraction: 0.40,
+            motionDutyCycle: 0.951,
+            hrStdBpm: 16.4,
+          ),
+        ),
+        'general_workout',
+      );
+    });
   });
 }
+

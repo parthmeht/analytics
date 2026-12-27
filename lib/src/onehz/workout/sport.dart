@@ -172,8 +172,12 @@ String physiologicalSportClassifier(WorkoutBout bout, MotionFeatures? feats) {
   }
 
   // 4. HIIT: pulsatile / high-oscillation intervals reaching high peak %HRR.
-  final isPulsatile =
-      bout.surgeCount >= 4 || (hrStd >= 12.0 && (duty ?? 1.0) <= 0.80);
+  // High 30 s HR oscillation (hrStd >= 15 bpm) at non-gait cadence (< 80 spm)
+  // also captures intense interval sessions whose recovery stays above
+  // 0.45 HRR (merging sets into < 4 surges) even at high wrist duty cycle.
+  final isPulsatile = bout.surgeCount >= 4 ||
+      (hrStd >= 12.0 && (duty ?? 1.0) <= 0.80) ||
+      (hrStd >= 15.0 && (cad == null || cad < 80.0));
   if (isPulsatile &&
       (pHrr ?? 0.0) >= 0.72 &&
       (mHrr ?? 0.0) >= 0.48 &&
